@@ -39,6 +39,7 @@ export default function App() {
       <div id="msg" />
 
       <div id="speedo" aria-label="Speed in kilometres per hour">
+        <div id="stage">HIGHWAY</div>
         <div className="digits">
           <span className="ghost">888</span>
           <span id="kmh">0</span>

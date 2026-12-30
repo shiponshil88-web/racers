@@ -1,39 +1,28 @@
 /*
- * Segmented, fully instanced highway world.
+ * Segmented, instanced world laid along the road spline (see track.js).
  *
- * The road is divided into 40 m "slots". Slot k sits at local z = -(k - base) * SLOT inside a
- * single group that slides by `phase` each frame. Matrices are only rewritten when the player
- * crosses a slot boundary, and everything about a slot is derived from its index, so nothing
- * ever changes appearance while visible.
+ * The road is divided into 40 m "slots". Each slot owns conforming ribbon meshes (road, shoulders,
+ * terrain, viaduct deck, light pools) and contributes instances to shared batches. Everything is built
+ * in world space; every frame the whole world is moved by the inverse of the player's road frame, so
+ * the car, cockpit and camera stay where they always were. Everything about a slot is derived from its
+ * index, so nothing ever changes appearance while visible.
  */
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import * as track from './track.js';
+import { createSurfaces } from './surfaces.js';
 
-export const SLOT = 40;
-const BEHIND = 3, AHEAD = 13;           // slots kept alive behind / ahead of the player
+const { SLOT, hash, RAIL_END, LAMP_END, HIGHWAY_END, RALLY_START, VIADUCT_MIN } = track;
+const BEHIND = 4, AHEAD = 13;           // slots kept alive behind / ahead of the player
 const COUNT = BEHIND + AHEAD + 1;
-const CITY_Y = -28;                     // ground level below the elevated sections
+const SEG = 8;                          // ribbon rows per slot (5 m)
 
-export function createWorld({ scene, renderer, roadMat, ROAD_W, RAIL_X, noiseField, fieldToCanvas, makeCanvas, tex, addMat, poolTex, glowTex }) {
+export function createWorld({ scene, renderer, roadMat, noiseField, fieldToCanvas, makeCanvas, tex, normalFromHeight, addMat, poolTex, glowTex }) {
   const smooth = THREE.MathUtils.smoothstep;
 
-  /* ---------- deterministic randomness ---------- */
-  const hash = (k, s) => { const v = Math.sin(k * 127.1 + s * 311.7) * 43758.5453; return v - Math.floor(v); };
-
-  /* ---------- zone layout ---------- */
-  const PATTERN = [['ground', 8], ['under', 4], ['bridge', 12], ['ground', 11], ['bridge', 9], ['under', 3], ['ground', 10], ['under', 5]];
-  const zones = [];
-  let patternI = 0;
-  function zone(k) {
-    if (k < 0) return 'ground';
-    while (zones.length <= k) {
-      const [type, len] = PATTERN[patternI % PATTERN.length];
-      const n = len + (patternI >= PATTERN.length ? Math.floor(hash(patternI, 9) * 5) - 1 : 0);
-      for (let i = 0; i < n; i++) zones.push(type);
-      patternI++;
-    }
-    return zones[k];
-  }
+  const zone = track.zone;
+  const surfaces = createSurfaces({ roadMat, noiseField, makeCanvas, tex, normalFromHeight });
 
   /* ---------- textures & materials ---------- */
   const gritH = noiseField(256, 256, 64);
@@ -60,31 +49,76 @@ export function createWorld({ scene, renderer, roadMat, ROAD_W, RAIL_X, noiseFie
   const poolMat = addMat(poolTex, 0xff8a28, .085, true);
   const spillMat = addMat(poolTex, 0xff8a28, .12, true);
 
+  const vergeMat = std({ map: gritTex, color: 0x75593c, roughness: 1 });
+  const rallyGround = std({ map: gritTex, color: 0x55503a, roughness: 1 });
+  const fasciaMat = std({ map: fineTex, color: 0x45464b, side: THREE.DoubleSide });
+  const postWhite = std({ color: 0xb9bcb6, roughness: .7 });
+  const reflRed = new THREE.MeshBasicMaterial({ color: new THREE.Color(1.5, .07, .04) });
+  const pineMat = std({ vertexColors: true, roughness: 1, flatShading: true });
+  const scrubMat = std({ color: 0x2f3520, roughness: 1, flatShading: true });
+
   /* ---------- instanced batches ---------- */
   const root = new THREE.Group(); scene.add(root);
+  root.matrixAutoUpdate = false;
   const batches = [];
   const dummy = new THREE.Object3D();
+  const origin = new THREE.Vector3();    // instance translations are stored relative to this
+  let curK = 0;                          // slot currently being built; local z = 0 is its centre
+  const at = z => curK * SLOT - z;       // local slot z -> distance along the road
   function batch(geo, mat, perSlot) {
     const m = new THREE.InstancedMesh(geo, mat, perSlot * COUNT);
     m.frustumCulled = false; m.count = 0; root.add(m); batches.push(m);
     return m;
   }
-  function put(mesh, x, y, z, ry = 0, sx = 1, sy = 1, sz = 1, rz = 0) {
-    if (mesh.count >= mesh.instanceMatrix.count) return;
-    dummy.position.set(x, y, z); dummy.rotation.set(0, ry, rz); dummy.scale.set(sx, sy, sz);
+  const local = new THREE.Quaternion(), euler = new THREE.Euler();
+  const va = new THREE.Vector3(), vb = new THREE.Vector3(), vx = new THREE.Vector3(), vy = new THREE.Vector3(), vz = new THREE.Vector3();
+  const basis = new THREE.Matrix4();
+  function commit(mesh, ry, rz, sx, sy, sz) {
+    dummy.quaternion.multiply(local.setFromEuler(euler.set(0, ry, rz)));
+    dummy.scale.set(sx, sy, sz);
+    dummy.position.sub(origin);
     dummy.updateMatrix(); mesh.setMatrixAt(mesh.count++, dummy.matrix);
   }
+  /* place on the banked road surface: x = lateral, y = height above road, z = local slot z */
+  function put(mesh, x, y, z, ry = 0, sx = 1, sy = 1, sz = 1, rz = 0) {
+    if (mesh.count >= mesh.instanceMatrix.count) return;
+    const d = at(z);
+    track.roadPoint(d, x, y, dummy.position);
+    track.orientation(d, dummy.quaternion);
+    commit(mesh, ry, rz, sx, sy, sz);
+  }
+  /* place upright at an absolute height (terrain objects) */
+  function putAt(mesh, x, worldY, z, ry = 0, sx = 1, sy = 1, sz = 1) {
+    if (mesh.count >= mesh.instanceMatrix.count) return;
+    const d = at(z);
+    track.flatPoint(d, x, worldY, dummy.position);
+    dummy.quaternion.setFromAxisAngle(vy.set(0, 1, 0), -track.headingAt(d));
+    commit(mesh, ry, 0, sx, sy, sz);
+  }
+  /* long pieces (rails, walls) are chained as chords that follow the curve; geometry is 1 m long */
+  function putLong(mesh, x, y, z = 0, ry = 0, sx = 1, sy = 1, length = SLOT, pieces = 4) {
+    const step = length / pieces;
+    for (let i = 0; i < pieces; i++) {
+      if (mesh.count >= mesh.instanceMatrix.count) return;
+      const z0 = z + length / 2 - i * step;
+      track.roadPoint(at(z0), x, y, va);
+      track.roadPoint(at(z0 - step), x, y, vb);
+      dummy.position.addVectors(va, vb).multiplyScalar(.5);
+      vz.subVectors(va, vb);
+      const len = vz.length();
+      vz.divideScalar(len);
+      vy.set(0, 1, 0).applyQuaternion(track.orientation(at(z0 - step / 2), dummy.quaternion));
+      vx.crossVectors(vy, vz).normalize();
+      vy.crossVectors(vz, vx);
+      dummy.quaternion.setFromRotationMatrix(basis.makeBasis(vx, vy, vz));
+      commit(mesh, ry, 0, sx, sy, len + .02);
+    }
+  }
 
-  const flat = (w, l) => new THREE.PlaneGeometry(w, l).rotateX(-Math.PI / 2);
   const box = (w, h, d) => new THREE.BoxGeometry(w, h, d);
   const unitBox = box(1, 1, 1);
 
-  // road
-  const road = batch(flat(ROAD_W, SLOT), roadMat, 1);
-
   // ground level
-  const earth = batch(unitBox, groundMat, 4);
-  const gravel = batch(flat(2.8, SLOT), gravelMat, 2);
   const bush = batch(new THREE.IcosahedronGeometry(1, 0), bushMat, 26);
   const tree = batch(new THREE.ConeGeometry(1, 1, 7).translate(0, .5, 0), treeMat, 14);
 
@@ -93,7 +127,7 @@ export function createWorld({ scene, renderer, roadMat, ROAD_W, RAIL_X, noiseFie
   const prof = [[0, 0], [.07, .05], [.02, .12], [.02, .17], [.07, .24], [0, .31]];
   prof.forEach((p, i) => i ? railShape.lineTo(p[0], p[1]) : railShape.moveTo(p[0], p[1]));
   for (let i = prof.length - 1; i >= 0; i--) railShape.lineTo(prof[i][0] - .018, prof[i][1]);
-  const rail = batch(new THREE.ExtrudeGeometry(railShape, { depth: SLOT, bevelEnabled: false }).translate(0, 0, -SLOT / 2), railMat, 2);
+  const rail = batch(new THREE.ExtrudeGeometry(railShape, { depth: 1, bevelEnabled: false }).translate(0, 0, -.5), railMat, 8);
   const post = batch(box(.09, .85, .13), railMat, 20);
   const reflAmber = batch(box(.04, .07, .02), reflMat, 10);
   const reflW = batch(box(.04, .07, .02), reflWhite, 10);
@@ -101,16 +135,38 @@ export function createWorld({ scene, renderer, roadMat, ROAD_W, RAIL_X, noiseFie
   // concrete safety barrier (inner face at local x = 0, body toward -x)
   const bs = new THREE.Shape();
   bs.moveTo(0, 0); bs.lineTo(-.02, .22); bs.lineTo(-.14, .38); bs.lineTo(-.18, .95); bs.lineTo(-.4, .95); bs.lineTo(-.46, 0); bs.closePath();
-  const barrier = batch(new THREE.ExtrudeGeometry(bs, { depth: SLOT - .12, bevelEnabled: false }).translate(0, 0, -SLOT / 2), concreteMat, 4);
+  const barrier = batch(new THREE.ExtrudeGeometry(bs, { depth: 1, bevelEnabled: false }).translate(0, 0, -.5), concreteMat, 16);
 
   // bridge structure
-  const slab = batch(unitBox, darkConcrete, 12);
-  const handrail = batch(box(.08, .08, SLOT), railMat, 2);
+  const slab = batch(unitBox, darkConcrete, 24);
+  const handrail = batch(box(.08, .08, 1), railMat, 8);
   const stanchion = batch(box(.05, .3, .05), railMat, 20);
 
   // underpass
-  const wall = batch(unitBox, concreteMat, 8);
-  const strip = batch(unitBox, stripMat, 8);
+  const wall = batch(unitBox, concreteMat, 10);
+  const strip = batch(unitBox, stripMat, 16);
+
+  // rally stage dressing
+  const tint = (geo, hex) => {
+    const g = geo.toNonIndexed(), col = new THREE.Color(hex), n = g.attributes.position.count;
+    g.setAttribute('color', new THREE.Float32BufferAttribute(Array.from({ length: n }, () => [col.r, col.g, col.b]).flat(), 3));
+    return g;
+  };
+  const pineGeo = mergeGeometries([
+    tint(new THREE.CylinderGeometry(.04, .06, .3, 5).translate(0, .15, 0), 0x22170f),
+    tint(new THREE.ConeGeometry(.3, .45, 7).translate(0, .42, 0), 0x0f2216),
+    tint(new THREE.ConeGeometry(.23, .4, 7).translate(0, .63, 0), 0x132a1a),
+    tint(new THREE.ConeGeometry(.15, .34, 7).translate(0, .83, 0), 0x18321f)
+  ]);
+  const pine = batch(pineGeo, pineMat, 64);
+  const scrub = batch(new THREE.IcosahedronGeometry(1, 0), scrubMat, 72);
+  const marker = batch(box(.1, 1, .07).translate(0, .5, 0), postWhite, 10);
+  const markerRed = batch(box(.085, .2, .02), reflRed, 5);
+  const markerWhite = batch(box(.085, .2, .02), reflWhite, 5);
+  const chevronGeo = new THREE.PlaneGeometry(1.15, 1.15);
+  const chevronMat = dir => new THREE.MeshBasicMaterial({ map: surfaces.chevronTex(dir), color: 0x9a9a9a, side: THREE.DoubleSide });
+  const chevronR = batch(chevronGeo, chevronMat(1), 8), chevronL = batch(chevronGeo, chevronMat(-1), 8);
+  const chevronPost = batch(box(.08, 1.2, .08).translate(0, .6, 0), poleMat, 8);
 
   // street lamps
   const pole = batch(new THREE.CylinderGeometry(.09, .17, 9, 8).translate(0, 4.5, 0), poleMat, 3);
@@ -118,8 +174,6 @@ export function createWorld({ scene, renderer, roadMat, ROAD_W, RAIL_X, noiseFie
   const arm = batch(new THREE.TubeGeometry(armCurve, 12, .07, 6), poleMat, 1);
   const head = batch(new RoundedBoxGeometry(1, .22, .42, 2, .1), poleMat, 1);
   const lens = batch(new THREE.SphereGeometry(.22, 12, 8).scale(1.5, .45, .8), lensMat, 6);
-  const pool = batch(flat(15, 22), poolMat, 1);
-  const spill = batch(flat(5, 11), spillMat, 4);
 
   const coneMat = new THREE.ShaderMaterial({
     transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
@@ -186,9 +240,12 @@ export function createWorld({ scene, renderer, roadMat, ROAD_W, RAIL_X, noiseFie
     const p = new THREE.Points(geo, mat);
     p.frustumCulled = false; root.add(p);
     let n = 0;
+    const v = new THREE.Vector3();
+    function push() { v.sub(origin); geo.attributes.position.setXYZ(n++, v.x, v.y, v.z); }
     return {
-      reset() { n = 0; },
-      add(x, y, z) { if (n < max) geo.attributes.position.setXYZ(n++, x, y, z); },
+      reset() { n = 0; p.position.copy(origin); },
+      add(x, y, z) { if (n < max) { track.roadPoint(at(z), x, y, v); push(); } },
+      addAt(x, worldY, z) { if (n < max) { track.flatPoint(at(z), x, worldY, v); push(); } },
       commit() { geo.setDrawRange(0, n); geo.attributes.position.needsUpdate = true; }
     };
   }
@@ -197,22 +254,139 @@ export function createWorld({ scene, renderer, roadMat, ROAD_W, RAIL_X, noiseFie
 
   /* ---------- lamp placement ---------- */
   const lampSide = k => (((k % 2) + 2) % 2 ? 1 : -1);
+  const lampFade = d => 1 - smooth(d, HIGHWAY_END, LAMP_END);
   function lampInfo(k) {
-    const s = lampSide(k), under = zone(k) === 'under';
-    return under ? { x: s * 8.2, y: 4.9, power: .42 } : { x: s * 6.3, y: 9.2, power: 1 };
+    const s = lampSide(k), under = zone(k) === 'under', f = lampFade(k * SLOT);
+    return under ? { x: s * 8.2, y: 4.9, power: .42 * f } : { x: s * 6.3, y: 9.2, power: f };
+  }
+
+  /* ---------- conforming ribbon meshes (one set per slot) ---------- */
+  const point = new THREE.Vector3(), base_ = new THREE.Vector3();
+  /* rows along the road, each row a left-to-right list of [world point, u, v, alpha] */
+  function ribbon(group, mat, rows, d0, d1, row, alpha) {
+    const pos = [], uv = [], col = [], idx = [];
+    let cols = 0;
+    for (let i = 0; i <= rows; i++) {
+      const d = d0 + (d1 - d0) * i / rows, pts = row(d, i / rows);
+      cols = pts.length;
+      for (const [p, u, v] of pts) {
+        pos.push(p.x - base_.x, p.y - base_.y, p.z - base_.z); uv.push(u, v);
+        if (alpha) col.push(1, 1, 1, alpha(d));
+      }
+    }
+    for (let i = 0; i < rows; i++) for (let j = 0; j < cols - 1; j++) {
+      const a = i * cols + j, b = a + 1, c = a + cols, e = c + 1;
+      idx.push(a, b, c, b, e, c);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+    if (alpha) geo.setAttribute('color', new THREE.Float32BufferAttribute(col, 4));
+    geo.setIndex(idx); geo.computeVertexNormals();
+    const mesh = new THREE.Mesh(geo, mat);
+    group.add(mesh);
+    return mesh;
+  }
+  const onRoad = (d, lat, h, u, v) => [track.roadPoint(d, lat, h, new THREE.Vector3()), u, v];
+  const onFlat = (d, lat, y, u, v) => [track.flatPoint(d, lat, y, new THREE.Vector3()), u, v];
+  /* light pool decal that hugs the road surface */
+  function decal(group, mat, lat, dMid, width, length, h) {
+    ribbon(group, mat, 6, dMid - length / 2, dMid + length / 2, (d, t) =>
+      [0, 1, 2, 3].map(j => onRoad(d, lat + (j / 3 - .5) * width, h, j / 3, t)));
+  }
+
+  /* terrain cross-section on one side: [lateral, world height] from road edge outwards */
+  function profile(d, s) {
+    const G = track.groundY(d), rs = track.rise(d), hw = track.halfWidth(d), edge = hw + track.shoulderWidth(d);
+    const w = smooth(d, 2600, RALLY_START);
+    const bank = Math.max(0, 1.1 + 1.6 * Math.sin(d / 37 + s * 2) + Math.sin(d / 13 + s)) * w;
+    let p0, p1;
+    if (rs >= VIADUCT_MIN) { p0 = [hw, G]; p1 = [edge + 6, G]; }
+    else {
+      track.roadPoint(d, s * edge, -.02, point);
+      p0 = [edge, point.y];
+      p1 = [edge + .6 + rs * 1.6, rs > .05 ? G : point.y];
+    }
+    return [p0, p1, [Math.max(21, p1[0] + 1), G + bank], [42, G + bank * 1.6], [110 - w * 50, G - w * 2.5]];
+  }
+  function terrainY(d, s, lat) {
+    const p = profile(d, s);
+    for (let i = 1; i < p.length; i++) if (lat <= p[i][0])
+      return THREE.MathUtils.lerp(p[i - 1][1], p[i][1], THREE.MathUtils.clamp((lat - p[i - 1][0]) / (p[i][0] - p[i - 1][0]), 0, 1));
+    return p[p.length - 1][1];
+  }
+  /* on the inside of a bend, never reach past the centre of curvature (that would fold onto the road) */
+  function reach(d, s) {
+    const k = Math.max(Math.abs(track.curvature(d)), Math.abs(track.curvature(d + 25)), Math.abs(track.curvature(d - 25)));
+    return track.curvature(d) * s > 0 && k > 0 ? Math.max(14, .8 / k) : 1e9;
+  }
+
+  function buildRibbons(k) {
+    const group = new THREE.Group(), c = k * SLOT, d0 = c - SLOT / 2, d1 = c + SLOT / 2;
+    track.center(c, base_); group.position.copy(base_); root.add(group);
+    const V = d => (d - d0) / SLOT;
+
+    // carriageway
+    const surface = d0 >= RALLY_START - 20 ? surfaces.dirt : d0 >= HIGHWAY_END - 20 ? surfaces.cracked : roadMat;
+    const carriage = (d, lift) => {
+      const hw = track.halfWidth(d);
+      return [0, 1, 2, 3, 4].map(j => onRoad(d, (j / 2 - 1) * hw, lift, j / 4, V(d)));
+    };
+    ribbon(group, surface, SEG, d0, d1, d => carriage(d, 0));
+    if (surface !== surfaces.dirt && d1 > RALLY_START - 200)     // dirt creeps over the old asphalt
+      ribbon(group, surfaces.dirtFade, SEG, d0, d1, d => carriage(d, .006), d => smooth(d, RALLY_START - 200, RALLY_START - 20));
+
+    // shoulders and terrain
+    const rally = c >= RALLY_START - 100;
+    for (const s of [-1, 1]) ribbon(group, c >= RALLY_START ? vergeMat : gravelMat, SEG, d0, d1, d => {
+      const hw = track.halfWidth(d), out = hw + track.shoulderWidth(d);
+      const a = onRoad(d, s * hw, -.008, 0, V(d)), b = onRoad(d, s * out, -.02, 1, V(d));
+      return s > 0 ? [a, b] : [b, a];
+    });
+    ribbon(group, rally ? rallyGround : groundMat, SEG, d0, d1, d => {
+      const row = [], G = track.groundY(d);
+      const side = s => {
+        const max = reach(d, s);
+        return profile(d, s).map(([lat, y]) => onFlat(d, s * Math.min(lat, max), y, s * Math.min(lat, max) / 110, V(d)));
+      };
+      row.push(...side(-1).reverse());
+      row.push(onFlat(d, 0, track.rise(d) >= VIADUCT_MIN ? G : track.roadY(d) - .15, 0, V(d)));
+      row.push(...side(1));
+      return row;
+    });
+
+    // viaduct fascia and soffit
+    if (track.rise(d0) >= VIADUCT_MIN || track.rise(d1) >= VIADUCT_MIN) {
+      const hw = track.HIGHWAY_HALF + 1.2;
+      const section = [[-hw, .12], [-hw, -.75], [-4, -1.45], [-4, -2.1], [4, -2.1], [4, -1.45], [hw, -.75], [hw, .12]];
+      ribbon(group, fasciaMat, SEG, d0, d1, d => section.map(([lat, h], j) =>
+        onRoad(d, lat, track.rise(d) >= VIADUCT_MIN ? h : Math.min(h, -.03), j, V(d) * 4)));
+    }
+
+    // light pools under the lamps
+    if (c < LAMP_END) {
+      if (zone(k) === 'under') {
+        for (const s of [-1, 1]) for (const dz of [-10, 10]) decal(group, spillMat, s * 7.6, c - dz, 5, 11, .03);
+      } else decal(group, poolMat, lampSide(k) * 5.2, c, 15, 22, .025);
+    }
+    return group;
   }
 
   /* ---------- slot builders ---------- */
   function addBuilding(k, salt, x, baseY, z, maxH) {
+    const s = Math.sign(x);
+    if (Math.abs(x) > reach(at(z), s) - 6) return;
     let i = Math.floor(hash(k, salt) * B.length);
     if (buildings[i].h > maxH) i = hash(k, salt + 1) < .5 ? 0 : 2;
     const sc = .8 + hash(k, salt + 2) * .4;
     const ry = hash(k, salt + 3) < .5 ? 0 : Math.PI / 2;
-    put(buildings[i].mesh, x, baseY, z, ry, sc, sc, sc);
-    if (buildings[i].h >= 34 && hash(k, salt + 4) < .6) put(beacon, x, baseY + buildings[i].h * sc + .3, z);
+    const y = track.groundY(at(z)) + baseY;
+    putAt(buildings[i].mesh, x, y, z, ry, sc, sc, sc);
+    if (buildings[i].h >= 34 && hash(k, salt + 4) < .6) putAt(beacon, x, y + buildings[i].h * sc + .3, z);
   }
 
   function lampPost(k, z) {
+    if (k * SLOT >= LAMP_END) return;
     const s = lampSide(k), ry = s < 0 ? Math.PI : 0, x = s * 9.8;
     put(pole, x, 0, z);
     put(arm, x, 0, z, ry);
@@ -220,93 +394,97 @@ export function createWorld({ scene, renderer, roadMat, ROAD_W, RAIL_X, noiseFie
     put(lens, x - s * 3.5, 9.54, z);
     halos.add(x - s * 3.5, 9.5, z);
     put(cone, x - s * 3.5, 9.5, z);
-    put(pool, s * 5.2, .015, z);
   }
 
-  function guardRails(z) {
+  function guardRails(k, z) {
+    if (k * SLOT + SLOT / 2 > RAIL_END + SLOT) return;
+    const rx = d => track.halfWidth(d);
     for (const s of [-1, 1]) {
-      put(rail, s * RAIL_X, .45, z, s > 0 ? Math.PI : 0);
+      putLong(rail, s * rx(at(z)), .45, z, s > 0 ? Math.PI : 0);
       for (let i = 0; i < 10; i++) {
         const pz = z - 18 + i * 4;
-        put(post, s * (RAIL_X + .09), .42, pz);
-        if (i % 2 === 0) put(s < 0 ? reflAmber : reflW, s * (RAIL_X - .09), .62, pz);
+        put(post, s * (rx(at(pz)) + .09), .42, pz);
+        if (i % 2 === 0) put(s < 0 ? reflAmber : reflW, s * (rx(at(pz)) - .09), .62, pz);
       }
     }
   }
 
   function groundSlot(k, z) {
+    const c = k * SLOT;
     for (const s of [-1, 1]) {
-      // embankment block: its end faces close the gap where a bridge begins
-      put(earth, s * (RAIL_X + 55), CITY_Y / 2 - .02, z, 0, 110, -CITY_Y, SLOT);
-      put(gravel, s * (RAIL_X + 1.4), -.008, z);
       const o = s < 0 ? 0 : 500;
-      for (let i = 0; i < 13; i++) {
-        const near = i < 5;
-        const x = near ? 10.6 + hash(k, o + i) * 3 : 13 + hash(k, o + i) * 18;
-        const size = near ? .18 + hash(k, o + i + 40) * .35 : .45 + hash(k, o + i + 40) * 1.1;
-        put(bush, s * x, size * .45, z - 20 + (i * 3.1 + hash(k, o + i + 80) * 6) % SLOT, hash(k, o + i + 9) * 6, size * 1.4, size * .8, size * 1.2);
-      }
-      for (let i = 0; i < 7; i++) if (hash(k, o + i + 130) < .65) {
-        const h = 3 + hash(k, o + i + 140) * 5;
-        put(tree, s * (19 + hash(k, o + i + 150) * 28), -.1, z - 20 + i * 5.7 + hash(k, o + i + 160) * 3, hash(k, i) * 6, h * .28, h, h * .28);
+      if (c < 2850) {
+        for (let i = 0; i < 13; i++) {
+          const near = i < 5;
+          const x = near ? 10.6 + hash(k, o + i) * 3 : 13 + hash(k, o + i) * 18;
+          const size = near ? .18 + hash(k, o + i + 40) * .35 : .45 + hash(k, o + i + 40) * 1.1;
+          const pz = z - 20 + (i * 3.1 + hash(k, o + i + 80) * 6) % SLOT, d = at(pz);
+          const lat = x + track.rise(d) * 1.6;
+          if (lat > reach(d, s)) continue;
+          putAt(bush, s * lat, terrainY(d, s, lat) + size * .45, pz, hash(k, o + i + 9) * 6, size * 1.4, size * .8, size * 1.2);
+        }
+        for (let i = 0; i < 7; i++) if (hash(k, o + i + 130) < .65) {
+          const h = 3 + hash(k, o + i + 140) * 5, lat = 24 + hash(k, o + i + 150) * 26;
+          const pz = z - 20 + i * 5.7 + hash(k, o + i + 160) * 3, d = at(pz);
+          if (lat > reach(d, s)) continue;
+          putAt(tree, s * lat, terrainY(d, s, lat) - .1, pz, hash(k, i) * 6, h * .28, h, h * .28);
+        }
       }
       // occasional concrete barrier run behind the shoulder
-      if (hash(Math.floor(k / 3), o + 7) < .3) put(barrier, s * 11.7, 0, z, s > 0 ? Math.PI : 0, 1, .85, 1);
-      for (let i = 0; i < 3; i++) if (hash(k, o + i + 200) < .6)
+      if (c < 2400 && track.rise(c) === 0 && track.rise(c + 20) === 0 && track.rise(c - 20) === 0 && hash(Math.floor(k / 3), o + 7) < .3)
+        putLong(barrier, s * 11.7, 0, z, s > 0 ? Math.PI : 0, 1, .85);
+      if (c < HIGHWAY_END + 100) for (let i = 0; i < 3; i++) if (hash(k, o + i + 200) < .6)
         addBuilding(k, o + 210 + i * 7, s * (52 + hash(k, o + i + 220) * 55), -1, z - 13 + i * 13, 34);
     }
-    guardRails(z);
+    guardRails(k, z);
     lampPost(k, z);
   }
 
   function bridgeSlot(k, z) {
-    // deck and fascia
-    put(slab, 0, -.75, z, 0, ROAD_W + 2.4, 1.4, SLOT);
-    put(slab, 0, -1.9, z, 0, 8, .9, SLOT);
-    // pier with cap
-    put(slab, 0, -2.8, z, 0, 14, 1, 2.6);
-    for (const x of [-4.5, 4.5]) put(slab, x, (CITY_Y - 3) / 2, z, 0, 1.8, -CITY_Y - 3, 1.8);
-    for (const s of [-1, 1]) {
-      put(barrier, s * RAIL_X, 0, z, s > 0 ? Math.PI : 0, 1, .74, 1);
-      put(slab, s * (ROAD_W / 2 + 1.05), -.1, z, 0, .35, .5, SLOT);
-      put(handrail, s * (RAIL_X + .29), 1.0, z);
-      for (let i = 0; i < 10; i++) put(stanchion, s * (RAIL_X + .29), .85, z - 18 + i * 4);
-      for (let i = 0; i < 5; i++) put(s < 0 ? reflAmber : reflW, s * (RAIL_X - .06), .5, z - 16 + i * 8);
+    // piers with caps under the raised deck
+    for (const dz of [-10, 10]) {
+      const d = at(z + dz), h = track.rise(d);
+      if (h < VIADUCT_MIN) continue;
+      put(slab, 0, -2.5, z + dz, 0, 14, .9, 2.6);
+      const top = track.roadY(d) - 2.8, bottom = track.groundY(d) - 1;
+      for (const x of [-4.5, 4.5]) if (top > bottom) putAt(slab, x, (top + bottom) / 2, z + dz, 0, 1.8, top - bottom, 1.8);
     }
-    // city below
-    put(earth, 0, CITY_Y - .5, z, 0, 1200, 1, SLOT);
+    for (const s of [-1, 1]) {
+      putLong(barrier, s * track.HIGHWAY_HALF, 0, z, s > 0 ? Math.PI : 0, 1, .74);
+      putLong(handrail, s * (track.HIGHWAY_HALF + .29), 1.0, z);
+      for (let i = 0; i < 10; i++) put(stanchion, s * (track.HIGHWAY_HALF + .29), .85, z - 18 + i * 4);
+      for (let i = 0; i < 5; i++) put(s < 0 ? reflAmber : reflW, s * (track.HIGHWAY_HALF - .06), .5, z - 16 + i * 8);
+    }
+    // city on the lower ground
     for (const s of [-1, 1]) {
       const o = s < 0 ? 0 : 500;
       for (let i = 0; i < 3; i++) // low and mid rise close to the deck
-        addBuilding(k, o + 300 + i * 7, s * (19 + hash(k, o + i + 310) * 14), CITY_Y, z - 13 + i * 13 + hash(k, o + i + 320) * 3, 28);
+        addBuilding(k, o + 300 + i * 7, s * (25 + hash(k, o + i + 310) * 14), -1, z - 13 + i * 13 + hash(k, o + i + 320) * 3, 28);
       for (let i = 0; i < 4; i++)
-        addBuilding(k, o + 340 + i * 7, s * (42 + hash(k, o + i + 350) * 80), CITY_Y, z - 15 + i * 10, 52);
+        addBuilding(k, o + 340 + i * 7, s * (45 + hash(k, o + i + 350) * 62), -1, z - 15 + i * 10, 52);
       for (let i = 0; i < 15; i++)
-        cityLights.add(s * (11 + hash(k, o + i + 400) * 110), CITY_Y + 1 + hash(k, o + i + 430) * 2, z - 20 + hash(k, o + i + 460) * SLOT);
+        cityLights.addAt(s * Math.min(18 + hash(k, o + i + 400) * 100, reach(at(z), s)), track.groundY(at(z)) + 1 + hash(k, o + i + 430) * 2, z - 20 + hash(k, o + i + 460) * SLOT);
       for (let i = 0; i < 24; i++) // the wider city, visible out over the parapet
-        cityLights.add(s * (130 + hash(k, o + i + 700) * 430), CITY_Y + 2 + hash(k, o + i + 730) * 14, z - 20 + hash(k, o + i + 760) * SLOT);
+        cityLights.addAt(s * (130 + hash(k, o + i + 700) * 430), track.groundY(at(z)) + 2 + hash(k, o + i + 730) * 10, z - 20 + hash(k, o + i + 760) * SLOT);
     }
     lampPost(k, z);
   }
 
   function underSlot(k, z) {
     for (const s of [-1, 1]) {
-      put(earth, s * (RAIL_X + 55), CITY_Y / 2 - .02, z, 0, 110, -CITY_Y, SLOT);
-      put(gravel, s * (RAIL_X + 1.4), -.008, z);
-      put(barrier, s * RAIL_X, 0, z, s > 0 ? Math.PI : 0);
+      putLong(barrier, s * track.HIGHWAY_HALF, 0, z, s > 0 ? Math.PI : 0);
       // retaining wall, coping and ribs
-      put(wall, s * 10.6, 2.9, z, 0, 1, 5.8, SLOT);
-      put(slab, s * 10.5, 5.95, z, 0, 1.4, .3, SLOT);
+      putLong(wall, s * 10.6, 2.9, z, 0, 1, 5.8);
+      putLong(slab, s * 10.5, 5.95, z, 0, 1.4, .3);
       for (let i = 0; i < 5; i++) {
         put(slab, s * 10.07, 2.9, z - 16 + i * 8, 0, .12, 5.8, .5);
-        put(s < 0 ? reflAmber : reflW, s * (RAIL_X - .06), .6, z - 16 + i * 8);
+        put(s < 0 ? reflAmber : reflW, s * (track.HIGHWAY_HALF - .06), .6, z - 16 + i * 8);
       }
-      put(strip, s * 10.02, 1.55, z, 0, .04, .07, SLOT * .96);
+      putLong(strip, s * 10.02, 1.55, z, 0, .04, .07);
       // wall lamps
       for (const dz of [-10, 10]) {
         put(lens, s * 9.95, 4.9, z + dz, Math.PI / 2);
         halos.add(s * 9.7, 4.85, z + dz);
-        put(spill, s * 7.6, .018, z + dz);
       }
       for (let i = 0; i < 2; i++)
         addBuilding(k, (s < 0 ? 600 : 650) + i * 7, s * (48 + hash(k, i + 610) * 40), 4, z - 10 + i * 20, 34);
@@ -323,29 +501,103 @@ export function createWorld({ scene, renderer, roadMat, ROAD_W, RAIL_X, noiseFie
   }
 
   function gantry(k, z) {
+    if (k * SLOT > HIGHWAY_END - 100) return;
     put(slab, 0, 7.7, z + 8, 0, 19.6, .3, .3);
     for (const s of [-1, 1]) put(pole, s * 9.8, 0, z + 8, 0, 1, .87, 1);
-    const first = (Math.floor(k / 9) % 2) * 2;
+    const first = (Math.abs(Math.floor(k / 9)) % 2) * 2;
     put(signs[first], -3.8, 7, z + 8.25);
     put(signs[first + 1], 3.8, 7, z + 8.25);
   }
 
+  function chevron(lat, z, dir) {
+    const d = at(z), y = terrainY(d, Math.sign(lat), Math.abs(lat));
+    putAt(chevronPost, lat, y - .1, z);
+    putAt(dir > 0 ? chevronR : chevronL, lat, y + 1.45, z, Math.sign(lat) * -.25);
+  }
+
+  /* transition warnings, then forest, marker posts and bend chevrons */
+  function stageDressing(k, z) {
+    const c = k * SLOT;
+    if (c + SLOT / 2 < HIGHWAY_END) return;
+    // narrowing chevrons point back toward the centre
+    if (c < RALLY_START) for (const dz of [-10, 10]) {
+      const d = at(z + dz);
+      if (d < HIGHWAY_END || d >= RALLY_START) continue;
+      for (const s of [-1, 1]) chevron(s * (track.halfWidth(d) + 1.5), z + dz, -s);
+    }
+    // reflector posts: red on the left, white on the right
+    for (let i = 0; i < 5; i++) {
+      const pz = z - 16 + i * 8, d = at(pz);
+      if (d < 2700) continue;
+      for (const s of [-1, 1]) {
+        const lat = s * (track.halfWidth(d) + 1.2);
+        put(marker, lat, -.05, pz);
+        put(s < 0 ? markerRed : markerWhite, lat, .82, pz + .045);
+      }
+    }
+    // chevrons on the outside of tight bends
+    for (let i = 0; i < 4; i++) {
+      const pz = z - 15 + i * 10, d = at(pz), bend = track.curvature(d + 8);
+      if (d < RALLY_START || Math.abs(bend) < .0105) continue;
+      chevron(-Math.sign(bend) * (track.halfWidth(d) + 2.4), pz, Math.sign(bend));
+    }
+    // forest and scrub
+    const density = smooth(c, 2600, 3080);
+    for (const s of [-1, 1]) {
+      const o = s < 0 ? 1000 : 2000;
+      for (let i = 0; i < 32; i++) {
+        if (hash(k, o + i) > density) continue;
+        const pz = z - 20 + (i + hash(k, o + i + 40)) * SLOT / 32, d = at(pz);
+        const lat = track.halfWidth(d) + (i % 3 === 0 ? 3.6 + hash(k, o + i + 80) * 4 : 6 + hash(k, o + i + 80) * 32);
+        if (lat > reach(d, s)) continue;
+        const h = 3.5 + hash(k, o + i + 120) * 6;
+        putAt(pine, s * lat, terrainY(d, s, lat) - .2, pz, hash(k, o + i + 160) * 6, h * .85, h, h * .85);
+      }
+      for (let i = 0; i < 36; i++) {
+        if (hash(k, o + i + 200) > density) continue;
+        const pz = z - 20 + (i + hash(k, o + i + 240)) * SLOT / 36, d = at(pz);
+        const lat = track.halfWidth(d) + 2.3 + hash(k, o + i + 280) ** 2 * 14;
+        if (lat > reach(d, s)) continue;
+        const size = .18 + hash(k, o + i + 320) * .5;
+        putAt(scrub, s * lat, terrainY(d, s, lat) + size * .3, pz, hash(k, o + i + 360) * 6, size * 1.3, size * .8, size * 1.1);
+      }
+    }
+  }
+
   /* ---------- rebuild on slot change ---------- */
   let base = null;
+  const slots = new Map();
   function rebuild() {
-    batches.forEach(b => b.count = 0);
+    for (const [k, g] of slots) if (k < base - BEHIND || k > base + AHEAD) {
+      g.children.forEach(m => m.geometry.dispose()); root.remove(g); slots.delete(k);
+    }
+    track.center(base * SLOT, origin);
+    batches.forEach(b => { b.count = 0; b.position.copy(origin); });
     halos.reset(); cityLights.reset();
     for (let j = -BEHIND; j <= AHEAD; j++) {
-      const k = base + j, z = -j * SLOT, t = zone(k);
-      put(road, 0, 0, z);
+      const k = base + j, z = 0, t = zone(k);
+      curK = k;
+      if (!slots.has(k)) slots.set(k, buildRibbons(k));
       if (t === 'bridge') bridgeSlot(k, z);
       else if (t === 'under') underSlot(k, z);
       else groundSlot(k, z);
+      stageDressing(k, z);
       // signs announce each underpass, plus a regular gantry on open road
       if (t !== 'under' && (zone(k + 1) === 'under' || ((k % 9) + 9) % 9 === 5)) gantry(k, z);
     }
     batches.forEach(b => { b.instanceMatrix.needsUpdate = true; });
     halos.commit(); cityLights.commit();
+  }
+
+  /* ---------- player frame ---------- */
+  let playerD = 0;
+  const playerPos = new THREE.Vector3(), playerQuat = new THREE.Quaternion(), inverseQuat = new THREE.Quaternion();
+  const one = new THREE.Vector3(1, 1, 1);
+  /* road space (metres ahead of the player, lateral, height) -> scene space around the car */
+  function toLocal(ahead, lat, h, outPos, outQuat) {
+    track.roadPoint(playerD + ahead, lat, h, outPos).sub(playerPos).applyQuaternion(inverseQuat);
+    if (outQuat) track.orientation(playerD + ahead, outQuat).premultiply(inverseQuat);
+    return outPos;
   }
 
   /* ---------- fixed light pool ---------- */
@@ -357,13 +609,18 @@ export function createWorld({ scene, renderer, roadMat, ROAD_W, RAIL_X, noiseFie
 
   const size = new THREE.Vector2();
   function update(dist) {
-    const b = Math.floor(dist / SLOT), phase = dist - b * SLOT;
+    const b = Math.floor(dist / SLOT);
     if (b !== base) { base = b; rebuild(); }
-    root.position.z = phase;
+    playerD = dist;
+    track.center(dist, playerPos);
+    track.orientation(dist, playerQuat);
+    inverseQuat.copy(playerQuat).invert();
+    root.matrix.compose(playerPos, playerQuat, one).invert();
+    root.matrixWorldNeedsUpdate = true;
     uH.value = renderer.getDrawingBufferSize(size).y;
     for (let i = 0; i < lights.length; i++) {
-      const z = phase - i * SLOT, info = lampInfo(base + i);
-      lights[i].position.set(info.x, info.y - .2, z);
+      const rel = (base + i) * SLOT - dist, z = -rel, info = lampInfo(base + i);
+      toLocal(rel, info.x, info.y - .2, lights[i].position);
       lights[i].intensity = 250 * info.power * smooth(z, -200, -140) * (1 - smooth(z, 0, 40));
     }
   }
@@ -371,11 +628,12 @@ export function createWorld({ scene, renderer, roadMat, ROAD_W, RAIL_X, noiseFie
   function forEachLamp(cb) {
     for (let j = 0; j < 7; j++) {
       const k = base + j;
-      if (zone(k) === 'under') continue;
+      if (zone(k) === 'under' || k * SLOT >= LAMP_END) continue;
       const l = lampInfo(k);
-      cb(l.x, l.y, root.position.z - j * SLOT);
+      cb(l.x, l.y, playerD - k * SLOT);
     }
   }
 
-  return { update, forEachLamp, zoneAt: dist => zone(Math.round(dist / SLOT)), gritTex, railMat, reflMat };
+  const zoneAt = d => d >= RALLY_START ? 'rally' : d >= HIGHWAY_END ? 'transition' : zone(Math.round(d / SLOT));
+  return { update, forEachLamp, toLocal, inverseQuat, zoneAt, gritTex, railMat, reflMat };
 }

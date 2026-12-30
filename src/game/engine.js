@@ -6,6 +6,8 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { createWorld } from './world.js';
+import * as track from './track.js';
+import { createDust } from './dust.js';
 
 let booted = false;
 export function startGame(mount) {
@@ -14,7 +16,7 @@ booted = true;
 
 /* ================= CONSTANTS ================= */
 const LANES = [-5.4, -1.8, 1.8, 5.4];
-const ROAD_W = 17.8, RAIL_X = 8.9;
+const ROAD_W = 17.8;
 const CHUNK = 40;
 const EYE = new THREE.Vector3(-0.38, 1.22, 0);   // left-hand drive, cockpit origin
 const SEAT_UP = 0.035, SEAT_BACK = 0.145;          // camera offset: relaxed, sporty seating
@@ -260,7 +262,7 @@ scene.add(sky);
 
 /* ================= WORLD ================= */
 const roadMat = makeRoadMaterial();
-const world = createWorld({ scene, renderer, roadMat, ROAD_W, RAIL_X, noiseField, fieldToCanvas, makeCanvas, tex, addMat, poolTex, glowTex });
+const world = createWorld({ scene, renderer, roadMat, noiseField, fieldToCanvas, makeCanvas, tex, normalFromHeight, addMat, poolTex, glowTex });
 const { gritTex, railMat, reflMat } = world;
 
 /* ================= LIGHTING ================= */
@@ -280,8 +282,26 @@ for (const s of [-.65, .65]) {
   car.add(sp, sp.target);
   headlights.push(sp);
 }
-const beamPool = new THREE.Mesh(flatPlane(9, 34), addMat(poolTex, 0x9fb2d8, .022, true));
-beamPool.position.set(0, .03, -24); car.add(beamPool);
+// soft beam pool on the tarmac; its vertices are draped over the road each frame
+const beamGeo = new THREE.PlaneGeometry(9, 34, 2, 12).rotateX(-Math.PI / 2);
+const beamRest = beamGeo.attributes.position.array.slice();
+const beamPool = new THREE.Mesh(beamGeo, addMat(poolTex, 0x9fb2d8, .022, true));
+beamPool.frustumCulled = false; scene.add(beamPool);
+const beamPoint = new THREE.Vector3();
+function drapeBeam() {
+  const p = beamGeo.attributes.position, skew = Math.sin(car.rotation.y);
+  for (let i = 0; i < p.count; i++) {
+    const ahead = 24 - beamRest[i * 3 + 2];
+    world.toLocal(ahead, S.x + beamRest[i * 3] - skew * ahead, .035, beamPoint);
+    p.setXYZ(i, beamPoint.x, beamPoint.y, beamPoint.z);
+  }
+  p.needsUpdate = true;
+}
+
+// wide, low fog lamps: only lit once the street lights are gone
+const fogLamp = new THREE.SpotLight(0xffe2b0, 0, 70, .95, .9, 1.2);
+fogLamp.position.set(0, .7, -2.6); fogLamp.target.position.set(0, -.6, -18);
+car.add(fogLamp, fogLamp.target);
 
 const gaugeLight = new THREE.PointLight(0xff7a18, 0.028, 1.1, 2);
 gaugeLight.position.set(EYE.x, EYE.y - .25, -.64); car.add(gaugeLight);
@@ -621,15 +641,20 @@ function makeTraffic(typeIdx) {
   const red = new THREE.Mesh(flatPlane(4.2, 6), addMat(poolTex, 0xff1a0a, .09, true));
   red.position.set(0, .035, T.rear + 1.6); g.add(red);
   scene.add(g);
-  return { g, T, tailMat, glows, lane: 0, speed: 25, base: 25, z: 0, x: 0, passed: false, change: rand(4, 14), braking: 0 };
+  return { g, T, tailMat, glows, lane: 0, speed: 25, base: 25, z: 0, x: 0, passed: false, change: rand(4, 14), braking: 0, active: true };
 }
-function placeTraffic(c, zMin, zMax) {
+// inner lanes carry straight on as the two remaining lanes; outer ones squeeze in with the road
+const laneX = (lane, d) => lane === 1 || lane === 2 ? LANES[lane] : LANES[lane] * track.halfWidth(d) / (ROAD_W / 2);
+function placeTraffic(c, zMin, zMax, dist = 0) {
+  // no traffic is spawned beyond the highway
+  c.active = dist - (zMin + zMax) / 2 < track.HIGHWAY_END - 250;
+  if (!c.active) { c.g.visible = false; c.z = -9999; return false; }
   for (let tries = 0; tries < 20; tries++) {
     const lane = Math.random() * 4 | 0, z = rand(zMin, zMax);
-    if (traffic.some(o => o !== c && o.lane === lane && Math.abs(o.z - z) < 24)) continue;
+    if (traffic.some(o => o !== c && o.active && o.lane === lane && Math.abs(o.z - z) < 24)) continue;
     c.lane = lane; c.z = z;
     c.base = c.speed = c.T.len > 6 ? rand(21, 25) : [38, 33, 29, 25][lane] + rand(-3, 3);
-    c.x = LANES[lane]; c.passed = z > 0; return true;
+    c.x = laneX(lane, dist - z); c.passed = z > 0; return true;
   }
   c.z = zMin; return false;
 }
@@ -644,18 +669,21 @@ const streaks = Array.from({ length: 48 }, () => {
   m.visible = false; scene.add(m); return m;
 });
 let streakI = 0;
+const streakTurn = new THREE.Quaternion(), UP = new THREE.Vector3(0, 1, 0);
 function streak(x, h, z, color, strength, width) {
   const D = -z; if (D < 8 || D > 260 || streakI >= streaks.length) return;
   const camX = car.position.x + EYE.x, t = EYE.y / (EYE.y + h);
   const zr = z * t; if (zr > -4.5) return;
   const m = streaks[streakI++];
+  const lat = camX + (x - camX) * t;
+  if (Math.abs(lat) > track.halfWidth(S.dist - zr)) { streakI--; return; }
   m.visible = true;
-  m.position.set(camX + (x - camX) * t, .045, zr);
-  if (Math.abs(m.position.x) > ROAD_W / 2) { m.visible = false; return; }
   const len = clamp(D * t * 1.1, 4, 38);
   m.scale.set(width, 1, len);
-  m.rotation.y = Math.atan2(m.position.x - camX, m.position.z);
-  if (m.rotation.y > Math.PI / 2) m.rotation.y -= Math.PI; else if (m.rotation.y < -Math.PI / 2) m.rotation.y += Math.PI;
+  let turn = Math.atan2(lat - camX, zr);
+  if (turn > Math.PI / 2) turn -= Math.PI; else if (turn < -Math.PI / 2) turn += Math.PI;
+  world.toLocal(-zr, lat, .05, m.position, m.quaternion);
+  m.quaternion.multiply(streakTurn.setFromAxisAngle(UP, turn));
   m.material.color.set(color);
   m.material.opacity = strength * Math.exp(-((D * .006) ** 2)) * smooth(-zr, 4.5, 9);
 }
@@ -725,7 +753,7 @@ function initAudio() {
     const fl = ctx.createBiquadFilter(); fl.type = type; fl.frequency.value = f; fl.Q.value = q;
     const g = ctx.createGain(); g.gain.value = 0; s.connect(fl); fl.connect(g); g.connect(master); s.start(0, Math.random()); return { fl, g };
   };
-  audio = { ctx, master, filter, engGain, voices, lfo, lfoG, buf, road: noise('lowpass', 420, .7), wind: noise('bandpass', 900, .5), skid: noise('bandpass', 1500, 7), scrape: noise('highpass', 2400, 1) };
+  audio = { ctx, master, filter, engGain, voices, lfo, lfoG, buf, road: noise('lowpass', 420, .7), wind: noise('bandpass', 900, .5), skid: noise('bandpass', 1500, 7), scrape: noise('highpass', 2400, 1), rumble: noise('lowpass', 110, 1.4) };
 }
 function updateAudio(S) {
   if (!audio) return;
@@ -739,6 +767,7 @@ function updateAudio(S) {
   set(audio.road.g.gain, v * .5); set(audio.road.fl.frequency, 250 + v * 500);
   set(audio.wind.g.gain, v * v * .35); set(audio.wind.fl.frequency, 600 + v * 900);
   set(audio.skid.g.gain, S.skid * .16); set(audio.scrape.g.gain, S.scrape * .35, .02);
+  set(audio.rumble.g.gain, S.rumble * (.75 + Math.random() * .5), .02);
   set(audio.master.gain, muted ? 0 : .55);
 }
 function burst(vol, freq, dur) {
@@ -774,11 +803,12 @@ document.querySelectorAll('[data-k]').forEach(b => {
 });
 
 /* ================= SIMULATION ================= */
-const S = { x: LANES[1], speed: 24, latV: 0, steer: 0, throttle: 0, brake: 0, gear: 2, rpm: 3200, shiftT: 0, handbrake: false, boost: false, abs: false, skid: 0, scrape: 0, shake: 0, damage: 0, nearMiss: 0, dist: 0 };
+const S = { x: LANES[1], speed: 24, latV: 0, steer: 0, throttle: 0, brake: 0, gear: 2, rpm: 3200, shiftT: 0, handbrake: false, boost: false, abs: false, skid: 0, scrape: 0, shake: 0, damage: 0, nearMiss: 0, dist: 0, rumble: 0, slip: 0 };
 const GEAR_TOP = [15, 27, 40, 55, 75], GEAR_ACC = [7.2, 5.8, 4.5, 3.5, 2.7];
 const msgEl = document.getElementById('msg'), hudEl = document.getElementById('hud');
 const speedEl = document.getElementById('kmh'), rpmEl = document.getElementById('rpmbar');
-const ZONE_NAMES = { ground: 'OPEN HIGHWAY', bridge: 'CITY VIADUCT', under: 'UNDERPASS' };
+const ZONE_NAMES = { ground: 'OPEN HIGHWAY', bridge: 'CITY VIADUCT', under: 'UNDERPASS', transition: 'ROAD ENDS', rally: 'FOREST STAGE' };
+const stageEl = document.getElementById('stage');
 let msgT = 0;
 function flash(t) { msgEl.textContent = t; msgEl.style.opacity = 1; msgT = 1.2; }
 
@@ -812,19 +842,28 @@ function drive(dt) {
   if (!S.throttle) a -= S.speed > 1 ? .7 : 0;
   if (S.brake) a -= 15;
   if (S.handbrake) a -= 9;
+  // loose surface: the verge drags, the stage itself is slightly slower than tarmac
+  const loose = track.rallyFactor(S.dist);
+  const offRoad = Math.abs(S.x) + .8 > track.halfWidth(S.dist) && S.dist > track.RAIL_END;
+  if (S.speed > 1) a -= loose * S.speed * .025 + (offRoad ? S.speed * .1 : 0);
   S.speed = clamp(S.speed + a * dt, 0, S.boost ? 74 : 71);
   S.abs = S.brake > 0 && S.speed > 25;
 
   // lateral
   const maxLat = Math.min(S.speed * .3, 9.5);
-  const grip = S.handbrake ? 1.6 : 7;
-  S.latV = damp(S.latV, S.steer * maxLat * (S.handbrake ? 1.35 : 1), grip, dt);
+  const grip = S.handbrake ? 1.6 : THREE.MathUtils.lerp(7, 3.1, loose);
+  const wantLat = S.steer * maxLat * (S.handbrake ? 1.35 : 1);
+  S.latV = damp(S.latV, wantLat, grip, dt);
   S.x += S.latV * dt;
-  S.skid = clamp((S.handbrake && S.speed > 6 ? 1 : 0) + (S.speed > 40 && Math.abs(S.steer) > .9 ? .35 : 0) + (S.abs ? .2 : 0), 0, 1);
+  S.slip = (wantLat - S.latV) * loose;
+  // on the stage the car runs wide in bends, so they have to be driven
+  S.x -= clamp(track.curvature(S.dist) * S.speed * S.speed * .16, -3.5, 3.5) * loose * dt;
+  S.rumble = Math.min(1, S.speed / 30) * (loose * .5 + (offRoad ? .4 : 0));
+  S.skid = clamp((S.handbrake && S.speed > 6 ? 1 : 0) + (S.speed > 40 && Math.abs(S.steer) > .9 ? .35 : 0) + (S.abs ? .2 : 0) + Math.abs(S.slip) * .06, 0, 1);
 
-  // guardrails
+  // guardrails, or the earth bank once they end
   S.scrape = 0;
-  const lim = RAIL_X - 1.02;
+  const lim = track.lateralLimit(S.dist);
   if (Math.abs(S.x) > lim) {
     const s = Math.sign(S.x); S.x = s * lim;
     if (S.latV * s > 1.5) { burst(.5, 1800, .4); S.shake = Math.max(S.shake, .8); S.damage = 4; }
@@ -837,14 +876,21 @@ function drive(dt) {
 
 function updateTraffic(dt) {
   for (const c of traffic) {
+    if (!c.active) {
+      // bring parked cars back only while there is still highway ahead
+      if (S.dist + 360 < track.HIGHWAY_END - 250) placeTraffic(c, -460, -260, S.dist);
+      continue;
+    }
     let want = c.base;
     for (const o of traffic) {
-      if (o === c || Math.abs(o.x - c.x) > 2.4) continue;
+      if (o === c || !o.active || Math.abs(o.x - c.x) > 2.4) continue;
       const gap = c.z - o.z - (c.T.len + o.T.len) / 2;
       if (o.z < c.z && gap < 16) want = Math.min(want, o.speed * (gap < 6 ? .8 : 1));
     }
     // vehicles behind the player slow rather than ram
     if (c.z > 3 && c.z < 26 && Math.abs(c.x - S.x) < 2.3 && c.speed > S.speed) want = Math.min(want, S.speed * .92);
+    // nobody follows onto the stage: cars ahead pull away into the haze, cars behind drop back
+    if (S.dist - c.z > track.HIGHWAY_END + 100) want = c.z < 0 ? Math.max(want, S.speed + 22) : Math.min(want, S.speed * .5);
     c.braking = want < c.speed - 1.5 ? .5 : Math.max(0, c.braking - dt);
     c.speed = damp(c.speed, want, want < c.speed ? 3.5 : .7, dt);
     // occasional lane change
@@ -852,10 +898,13 @@ function updateTraffic(dt) {
     if (c.change < 0) {
       c.change = rand(6, 18);
       const nl = c.lane + (Math.random() < .5 ? -1 : 1);
-      if (nl >= 0 && nl < 4 && c.T.len < 6 && !(c.z > -35 && c.z < 30) &&
-        !traffic.some(o => o !== c && (o.lane === nl) && Math.abs(o.z - c.z) < 20)) c.lane = nl;
+      if (nl >= 0 && nl < 4 && S.dist - c.z < track.HIGHWAY_END - 100 && c.T.len < 6 && !(c.z > -35 && c.z < 30) &&
+        !traffic.some(o => o !== c && o.active && (o.lane === nl) && Math.abs(o.z - c.z) < 20)) c.lane = nl;
     }
-    c.x += clamp(LANES[c.lane] - c.x, -1.6 * dt, 1.6 * dt);
+    const d = S.dist - c.z;
+    if (d > track.HIGHWAY_END - 100) c.lane = clamp(c.lane, 1, 2); // lanes merge
+    const tx = laneX(c.lane, d);
+    c.x += clamp(tx - c.x, -1.6 * dt, 1.6 * dt);
     c.z += (S.speed - c.speed) * dt;
 
     // near miss
@@ -879,11 +928,13 @@ function updateTraffic(dt) {
         S.x = c.x + s * hw; S.latV = s * 2.2; S.speed *= 1 - .25 * dt; S.scrape = .6;
       }
     }
-    if (c.z > 90) placeTraffic(c, -460, -260);
-    else if (c.z < -500) placeTraffic(c, 35, 85);
+    if (c.z > 90) placeTraffic(c, -460, -260, S.dist);
+    else if (c.z < -500) placeTraffic(c, 35, 85, S.dist);
+    // drop out of the world once lost in the haze past the end of the highway
+    if (S.dist - c.z > 2850 && (c.z > 40 || c.z < -200)) { c.active = false; c.z = -9999; }
 
-    c.g.position.set(c.x, 0, c.z);
-    c.g.visible = c.z > -420;
+    world.toLocal(-c.z, c.x, 0, c.g.position, c.g.quaternion);
+    c.g.visible = c.active && c.z > -420;
     const bright = c.braking > 0 ? 1.8 : 1;
     c.tailMat.color.setRGB(2.2 * bright, .06 * bright, .03 * bright);
     const far = smooth(-c.z, 40, 250);
@@ -892,10 +943,11 @@ function updateTraffic(dt) {
 }
 
 function updateWorld() {
-  world.update(S.dist);
+  sky.quaternion.copy(world.inverseQuat);
   streakI = 0;
   world.forEachLamp((x, h, z) => streak(x, h, z, 0xff8a26, .07, 1.3));
   for (const c of traffic) {
+    if (!c.active) continue;
     const zr = c.z + c.T.rear;
     for (const s of [-1, 1]) streak(c.x + s * (c.T.w / 2 - .3), c.T.ly, zr, 0xff1a0c, c.braking > 0 ? .16 : .08, .45);
   }
@@ -909,18 +961,23 @@ function tick() {
   const dt = Math.min(clock.getDelta(), .05);
   time += dt; frame++;
   drive(dt);
+  world.update(S.dist);
   updateTraffic(dt);
   S.damage = Math.max(0, S.damage - dt);
   car.position.x = S.x;
   yaw = damp(yaw, -Math.atan2(S.latV, Math.max(S.speed, 14)) * .55, 8, dt);
-  car.rotation.y = yaw;
+  car.rotation.y = yaw - clamp(S.slip * .035, -.16, .16); // tail steps out on loose gravel
   updateWorld();
+  drapeBeam();
+  const loose = track.rallyFactor(S.dist);
+  fogLamp.intensity = 90 * track.rallyFactor(S.dist + 150);
+  dust.update(dt, S, loose);
 
   // dim the headlights when something is close ahead, so it never blows out
   let gap = 30;
   for (const c of traffic) {
     const rear = c.z + c.T.rear;
-    if (rear < 0 && Math.abs(c.x - S.x) < 3.2) gap = Math.min(gap, -rear - 2.4);
+    if (c.active && rear < 0 && Math.abs(c.x - S.x) < 3.2) gap = Math.min(gap, -rear - 2.4);
   }
   headPower = damp(headPower, HEAD_POWER * clamp(gap / 32, .08, 1), 7, dt);
   for (const h of headlights) h.intensity = headPower;
@@ -951,6 +1008,13 @@ function tick() {
 
   cockpit.position.y = EYE.y + bumpY * .55 + (S.rpm < 1500 ? Math.sin(time * 85) * .00035 : 0);
   wheel.rotation.z = -S.steer * 2.0;
+  if (S.rumble > 0) { // chassis rumble over ruts and stones
+    const r = S.rumble * calm;
+    camera.position.x += hf(71, 2) * r * .004;
+    camera.position.y += (hf(59, 0) * .007 + hf(167, 3) * .003) * r;
+    camera.rotation.z += hf(47, 5) * r * .0035;
+    cockpit.position.y += hf(67, 1) * r * .0025;
+  }
   sky.position.x = car.position.x;
 
   temp = damp(temp, .5 + (S.boost ? .08 : 0), .08, dt);
@@ -962,6 +1026,7 @@ function tick() {
 
   if (msgT > 0 && (msgT -= dt) <= 0) msgEl.style.opacity = 0;
   if (frame % 10 === 0) hudEl.innerHTML = `DISTANCE ${(S.dist / 1000).toFixed(2)} KM<br>CLOSE PASSES ${S.nearMiss}<br>${ZONE_NAMES[world.zoneAt(S.dist)]}${muted ? '<br>MUTED' : ''}`;
+  { const stage = track.stageAt(S.dist); if (stageEl.textContent !== stage) stageEl.textContent = stage; }
   if (frame % 4 === 0) {
     const kmh = Math.round(S.speed * 3.6);
     if (kmh !== hudKmh) { hudKmh = kmh; speedEl.textContent = kmh; }
@@ -990,6 +1055,7 @@ function tick() {
     fpsT = 0; fpsN = 0;
   }
 }
+const dust = createDust({ scene, renderer, world });
 drawCluster(S, 0);
 world.update(0);
 renderer.compile(scene, camera);
